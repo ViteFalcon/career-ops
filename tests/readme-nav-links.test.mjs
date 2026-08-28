@@ -9,10 +9,12 @@
 //
 // 1. NAV PARITY. The language switcher at the top of each README is the only
 //    path between translations. When a new translation lands, its own file gets
-//    the full switcher and the 16 existing ones are forgotten -- so the new
-//    language is reachable from itself and from nowhere else. Found exactly
-//    that: README.ta.md and README.tr.md were linked from 2 of 17 entry points,
-//    orphaning both from every reader who did not start in English.
+//    the full switcher and the existing ones are forgotten -- so the new
+//    language is reachable from itself and from almost nowhere else. Found
+//    exactly that: at d6435ef, README.tr.md was linked from 2 of 17 entry
+//    points and README.ta.md from 3 of 17 (README.md, README.es.md and its own
+//    file), orphaning both from nearly every reader who did not start in
+//    English.
 //
 //    Presence is asserted, NOT order. The translations do not agree on order
 //    (README.ta.md lists Deutsch before Español) and there is no reason to make
@@ -28,6 +30,19 @@
 //    `docs/setup.md` against the real `docs/SETUP.md` passes on a maintainer's
 //    laptop and 404s on GitHub -- existsSync() cannot see the difference. Each
 //    path segment is matched against its parent's readdir instead.
+//
+//    Extraction must cover the syntax CommonMark actually allows, not the
+//    subset today's READMEs happen to use. A first version of this file matched
+//    only a bare inline destination followed immediately by ")" and only
+//    double-quoted src/srcset; of the six forms in the FIXTURES below, five
+//    extracted NOTHING and the sixth extracted a literal "<docs/x.md>" (which
+//    would also false-FAIL on an existing file written as [x](<README.md>)).
+//    A gate that certifies "every local link resolves" while silently skipping
+//    titled links, angle-bracket destinations, reference definitions and
+//    single-/unquoted HTML attributes defeats its own purpose, so the extractor
+//    is exercised against adversarial fixtures before it is trusted on the
+//    real files. See https://spec.commonmark.org/0.31.2/#links and
+//    https://spec.commonmark.org/0.31.2/#raw-html
 
 import { readdirSync, readFileSync } from 'fs';
 import { join } from 'path';
@@ -42,25 +57,116 @@ const readmes = readdirSync(ROOT).filter((f) => /^README[\w.-]*\.md$/.test(f)).s
 if (readmes.length >= 17) pass(`found ${readmes.length} README files (17 expected as of Aug 2026)`);
 else fail(`only ${readmes.length} README*.md files found — glob broken or files removed`);
 
+/**
+ * Strip fenced code blocks and inline code spans.
+ *
+ * Link syntax inside a fence is not a link -- the Project Structure tree and
+ * the shell snippets are full of brackets and paths that must not be resolved
+ * as targets. Removing them first is both the CommonMark reading and the only
+ * way the reference-definition pattern below stays free of false positives.
+ */
+function stripCode(md) {
+  return md
+    .replace(/^[ ]{0,3}(```|~~~)[\s\S]*?^[ ]{0,3}\1[^\n]*$/gm, '')
+    .replace(/`[^`\n]*`/g, '');
+}
+
+/** Unwrap a <...> destination and drop the #fragment. */
+const cleanDest = (d) => {
+  const inner = d.startsWith('<') && d.endsWith('>') ? d.slice(1, -1) : d;
+  return inner.split('#')[0].trim();
+};
+
+/**
+ * Every local link/asset target in a document.
+ *
+ * Covers, per CommonMark 0.31.2: inline destinations with an optional title in
+ * "", '' or (); angle-bracket destinations; reference-link DEFINITIONS (the
+ * half that carries the path -- `[g]: docs/x.md`); and src/srcset attributes
+ * in double-, single- and unquoted form, including srcset candidate lists.
+ */
+export function extractTargets(md) {
+  const src = stripCode(md);
+  const targets = new Set();
+  const add = (raw) => { const t = cleanDest(raw); if (t) targets.add(t); };
+
+  // [text](dest), [text](<dest>), each with an optional "title" / 'title' / (title)
+  for (const m of src.matchAll(/\]\(\s*(<[^<>\n]*>|[^\s()]+)(?:\s+(?:"[^"]*"|'[^']*'|\([^()]*\)))?\s*\)/g)) add(m[1]);
+  // [label]: dest "title"   (reference-link definitions)
+  for (const m of src.matchAll(/^[ ]{0,3}\[[^\]\n]+\]:\s*(<[^<>\n]*>|\S+)/gm)) add(m[1]);
+  // src=/srcset= in double, single, or unquoted form
+  for (const m of src.matchAll(/\b(?:src|srcset)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"'`]+))/gi)) {
+    const value = m[1] ?? m[2] ?? m[3] ?? '';
+    for (const cand of value.split(',')) {
+      const url = cand.trim().split(/\s+/)[0];   // drop the "2x" / "480w" descriptor
+      if (url) add(url);
+    }
+  }
+  return targets;
+}
+
+/** True for targets that point outside the repo and cannot be checked here. */
+export const isExternal = (t) => /^(https?:|mailto:|tel:|data:|#|\/\/)/i.test(t);
+
 /** Resolve a repo-relative path, requiring every segment to match on case. */
 const dirCache = new Map();
-function existsExact(relPath) {
+function existsExact(relPath, root = ROOT) {
   const segments = relPath.split('/').filter((s) => s !== '' && s !== '.');
-  let dir = ROOT;
-  for (let i = 0; i < segments.length; i++) {
+  let dir = root;
+  for (const segment of segments) {
     let entries = dirCache.get(dir);
     if (!entries) {
       try { entries = readdirSync(dir); } catch { return false; }
       dirCache.set(dir, entries);
     }
-    if (!entries.includes(segments[i])) return false;
-    dir = join(dir, segments[i]);
+    if (!entries.includes(segment)) return false;
+    dir = join(dir, segment);
   }
   return segments.length > 0;
 }
 
-/** True for targets that point outside the repo and cannot be checked here. */
-const isExternal = (t) => /^(https?:|mailto:|data:|#|\/\/)/i.test(t);
+/** The local targets in `md` that do not resolve on disk. */
+function unresolved(md, root = ROOT) {
+  return [...extractTargets(md)].filter((t) => !isExternal(t) && !existsExact(t, root)).sort();
+}
+
+// ------------------------------------------------------------------ fixtures
+// Each fixture pairs a valid syntax with a target that does NOT exist, and the
+// assertion is that the missing target actually reaches `unresolved`. Without
+// these, the integration scan below passes for the wrong reason: an extractor
+// that finds nothing reports nothing broken and looks identical to a clean run.
+const FIXTURES = [
+  ['inline destination with a title', '[guide](docs/MISSING1.md "setup")', 'docs/MISSING1.md'],
+  ['angle-bracket destination', '[guide](<docs/MISSING2.md>)', 'docs/MISSING2.md'],
+  ['reference-link definition', '[guide][g]\n\n[g]: docs/MISSING3.md', 'docs/MISSING3.md'],
+  ['single-quoted HTML attribute', "<img src='docs/MISSING4.png'>", 'docs/MISSING4.png'],
+  ['unquoted HTML attribute', '<img src=docs/MISSING5.png>', 'docs/MISSING5.png'],
+  ['srcset candidate with a descriptor', '<source srcset="docs/MISSING6.svg 2x">', 'docs/MISSING6.svg'],
+  ['title in single quotes', "[guide](docs/MISSING7.md 'setup')", 'docs/MISSING7.md'],
+  ['plain inline destination', '[guide](docs/MISSING8.md)', 'docs/MISSING8.md'],
+];
+for (const [name, md, expected] of FIXTURES) {
+  if (unresolved(md).includes(expected)) pass(`extractor: ${name} — missing target is caught`);
+  else fail(`extractor: ${name} — "${expected}" is never extracted, so a broken link in this form passes silently`);
+}
+
+// The other half of the contract: real, resolvable targets in the same shapes
+// must NOT be reported. The angle-bracket form is the specific regression --
+// the first extractor returned "<README.md>" verbatim, which resolves to
+// nothing and would have failed a correct link.
+const CLEAN = [
+  ['angle-bracket destination to a real file', '[x](<README.md>)'],
+  ['titled link to a real file', '[x](README.md "home")'],
+  ['fragment-only anchor', '[x](#section)'],
+  ['external link with parens in the title', '[x](https://example.com "a (b)")'],
+  ['path inside a fenced code block', '```\n[x](docs/NOT-A-LINK.md)\n```'],
+  ['path inside an inline code span', '`[x](docs/NOT-A-LINK.md)`'],
+];
+for (const [name, md] of CLEAN) {
+  const broken = unresolved(md);
+  if (broken.length === 0) pass(`extractor: ${name} — correctly reports nothing broken`);
+  else fail(`extractor: ${name} — false positive: ${broken.join(', ')}`);
+}
 
 // ---------------------------------------------------------------- nav parity
 for (const file of readmes) {
@@ -81,19 +187,7 @@ for (const file of readmes) {
 
 // ----------------------------------------------------------- link resolution
 for (const file of readmes) {
-  const content = readFileSync(join(ROOT, file), 'utf8');
-  const targets = new Set();
-
-  // Markdown links. The fragment is stripped: anchors are heading-derived and
-  // translated, so only the file half is checkable.
-  for (const m of content.matchAll(/\]\(([^)\s]+)\)/g)) targets.add(m[1].split('#')[0]);
-  // HTML assets. srcset carries a candidate list, hence the comma split; the
-  // optional descriptor ("2x") is dropped with the whitespace split.
-  for (const m of content.matchAll(/(?:src|srcset)="([^"]+)"/g)) {
-    for (const cand of m[1].split(',')) targets.add(cand.trim().split(/\s+/)[0]);
-  }
-
-  const broken = [...targets].filter((t) => t && !isExternal(t) && !existsExact(t)).sort();
+  const broken = unresolved(readFileSync(join(ROOT, file), 'utf8'));
   if (broken.length === 0) {
     pass(`${file}: every local link and asset resolves (case-exact)`);
   } else {
